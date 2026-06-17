@@ -15,7 +15,7 @@ spring:
     baseline-on-migrate: false
 
 jwt:
-  secret: ${JWT_SECRET:devpulse-dev-secret-key-that-is-at-least-two-hundred-and-fifty-six-bits-long-for-hmac-sha}
+  secret: ${JWT_SECRET}
   expiration: 86400000
 
 server:
