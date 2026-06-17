@@ -7,43 +7,41 @@ import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
-import java.time.Instant;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
-import java.util.Base64;
-import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
+import java.time.OffsetDateTime;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 @Service
 public class BitbucketService {
 
   private static final Logger log = LoggerFactory.getLogger(BitbucketService.class);
-  private static final String BITBUCKET_API_BASE = "https://api.bitbucket.org/2.0";
+  private static final String API_BASE = "https://api.bitbucket.org/2.0";
+  private static final ParameterizedTypeReference<Map<String, Object>> MAP_TYPE = new ParameterizedTypeReference<>() {
+  };
 
-  public BitbucketService() {
-  }
+  // ── Public API ───────────────────────────────────────────────────────
 
   public String validateTokenAndGetUsername(String email, String apiToken) {
     try {
-      RestClient client = buildClient(email, apiToken);
-
-      Map<String, Object> response = client.get()
+      Map<String, Object> response = buildClient(email, apiToken).get()
           .uri("/user")
           .retrieve()
           .onStatus(HttpStatusCode::isError, (req, res) -> {
             throw new IllegalArgumentException("Invalid Bitbucket credentials");
           })
-          .body(new ParameterizedTypeReference<Map<String, Object>>() {
-          });
+          .body(MAP_TYPE);
 
       if (response == null || !response.containsKey("username")) {
         throw new IllegalArgumentException("Invalid Bitbucket credentials response");
       }
 
-      String validatedUsername = (String) response.get("username");
-      log.info("Validated Bitbucket credentials for user: {}", validatedUsername);
-      return validatedUsername;
+      String username = (String) response.get("username");
+      log.info("Validated Bitbucket credentials for user: {}", username);
+      return username;
     } catch (IllegalArgumentException e) {
       throw e;
     } catch (Exception e) {
@@ -52,134 +50,180 @@ public class BitbucketService {
     }
   }
 
-  public Map<LocalDate, Integer> fetchCommitActivity(String username, String email,
-      String apiToken, String workspace, int year) {
-    Map<LocalDate, Integer> activity = new TreeMap<>();
-    LocalDate fromDate = LocalDate.of(year, 1, 1);
-    LocalDate toDate = LocalDate.of(year, 12, 31);
+  /**
+   * Fetches commit activity for a user across all repos in a workspace.
+   * Repos are fetched in parallel using virtual threads.
+   */
+  public Map<LocalDate, Integer> fetchCommitActivity(
+      String username, String email, String apiToken, String workspace, int year) {
+
+    LocalDate from = LocalDate.of(year, 1, 1);
+    LocalDate to = LocalDate.of(year, 12, 31);
+
+    log.info("Fetching Bitbucket commits for {} in workspace {} for year {}", username, workspace, year);
 
     try {
       RestClient client = buildClient(email, apiToken);
+      List<String> repoSlugs = listRepoSlugs(client, workspace);
+      log.info("Found {} repositories in workspace {}", repoSlugs.size(), workspace);
 
-      List<Map<String, Object>> repos = listRepositories(client, workspace);
+      Map<LocalDate, Integer> activity = fetchAllReposInParallel(client, workspace, repoSlugs, username, from, to);
 
-      for (Map<String, Object> repo : repos) {
-        String repoSlug = (String) repo.get("slug");
-        if (repoSlug == null) continue;
-        fetchCommitsForRepo(client, workspace, repoSlug, username, fromDate, toDate, activity);
-      }
+      int total = activity.values().stream().mapToInt(Integer::intValue).sum();
+      log.info("Total commits found for year {}: {}", year, total);
+      return activity;
     } catch (Exception e) {
       log.error("Failed to fetch Bitbucket commit activity", e);
+      return Map.of();
+    }
+  }
+
+  // ── Parallel repo fetching ───────────────────────────────────────────
+
+  private Map<LocalDate, Integer> fetchAllReposInParallel(
+      RestClient client, String workspace, List<String> repoSlugs,
+      String username, LocalDate from, LocalDate to) throws InterruptedException {
+
+    Map<LocalDate, Integer> activity = new ConcurrentHashMap<>();
+
+    try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      for (String slug : repoSlugs) {
+        executor.submit(() -> fetchCommitsForRepo(client, workspace, slug, username, from, to, activity));
+      }
+      executor.shutdown();
+      executor.awaitTermination(2, TimeUnit.MINUTES);
     }
 
-    return activity;
+    return new TreeMap<>(activity);
   }
+
+  // ── List repositories (paginated) ────────────────────────────────────
+
+  @SuppressWarnings("unchecked")
+  private List<String> listRepoSlugs(RestClient client, String workspace) {
+    List<String> slugs = new ArrayList<>();
+    String url = API_BASE + "/repositories/" + workspace + "?pagelen=100";
+
+    while (url != null) {
+      Map<String, Object> response = client.get()
+          .uri(url)
+          .retrieve()
+          .body(MAP_TYPE);
+
+      if (response == null)
+        break;
+
+      if (response.containsKey("values")) {
+        List<Map<String, Object>> repos = (List<Map<String, Object>>) response.get("values");
+        for (Map<String, Object> repo : repos) {
+          String slug = (String) repo.get("slug");
+          if (slug != null)
+            slugs.add(slug);
+        }
+      }
+
+      url = (String) response.get("next");
+    }
+
+    return slugs;
+  }
+
+  // ── Fetch commits for a single repo (paginated) ──────────────────────
+
+  @SuppressWarnings("unchecked")
+  private void fetchCommitsForRepo(
+      RestClient client, String workspace, String repoSlug,
+      String username, LocalDate from, LocalDate to,
+      Map<LocalDate, Integer> activity) {
+
+    String url = API_BASE + "/repositories/" + workspace + "/" + repoSlug + "/commits?pagelen=100";
+
+    try {
+      while (url != null) {
+        Map<String, Object> response = client.get()
+            .uri(url)
+            .retrieve()
+            .body(MAP_TYPE);
+
+        if (response == null || !response.containsKey("values"))
+          break;
+
+        List<Map<String, Object>> commits = (List<Map<String, Object>>) response.get("values");
+
+        boolean reachedBeforeRange = false;
+
+        for (Map<String, Object> commit : commits) {
+          LocalDate date = parseCommitDate(commit);
+          if (date == null)
+            continue;
+
+          // Commits are newest-first — stop once we pass the year boundary
+          if (date.isBefore(from)) {
+            reachedBeforeRange = true;
+            break;
+          }
+
+          if (date.isAfter(to))
+            continue;
+
+          if (isAuthor(commit, username)) {
+            activity.merge(date, 1, Integer::sum);
+          }
+        }
+
+        if (reachedBeforeRange)
+          break;
+
+        url = (String) response.get("next");
+      }
+    } catch (Exception e) {
+      log.warn("Failed to fetch commits for {}/{}: {}", workspace, repoSlug, e.getMessage());
+    }
+  }
+
+  // ── Helpers ──────────────────────────────────────────────────────────
 
   private RestClient buildClient(String email, String apiToken) {
     String encodedAuth = Base64.getEncoder()
         .encodeToString((email + ":" + apiToken).getBytes());
 
     return RestClient.builder()
-        .baseUrl(BITBUCKET_API_BASE)
+        .baseUrl(API_BASE)
         .defaultHeader("Authorization", "Basic " + encodedAuth)
         .defaultHeader("Accept", "application/json")
         .build();
   }
 
-  @SuppressWarnings("unchecked")
-  private List<Map<String, Object>> listRepositories(RestClient client, String workspace) {
-    List<Map<String, Object>> allRepos = new java.util.ArrayList<>();
-    String url = "/repositories/{workspace}?pagelen=100";
-
-    while (url != null) {
-      final String currentUrl = url;
-      Map<String, Object> response = client.get()
-          .uri(currentUrl, workspace)
-          .retrieve()
-          .body(new ParameterizedTypeReference<Map<String, Object>>() {
-          });
-
-      if (response != null && response.containsKey("values")) {
-        allRepos.addAll((List<Map<String, Object>>) response.get("values"));
-      }
-
-      // Follow pagination
-      url = response != null ? (String) response.get("next") : null;
-      if (url != null) {
-        // next is a full URL, strip the base
-        url = url.replace(BITBUCKET_API_BASE, "");
-      }
-    }
-
-    return allRepos;
-  }
-
-  @SuppressWarnings("unchecked")
-  private void fetchCommitsForRepo(RestClient client, String workspace, String repoSlug,
-      String authUsername, LocalDate fromDate, LocalDate toDate,
-      Map<LocalDate, Integer> activity) {
-    String url = "/repositories/{workspace}/{repo}/commits?pagelen=100";
-
+  private LocalDate parseCommitDate(Map<String, Object> commit) {
+    String dateStr = (String) commit.get("date");
+    if (dateStr == null)
+      return null;
     try {
-      while (url != null) {
-        final String currentUrl = url;
-        Map<String, Object> response = client.get()
-            .uri(currentUrl, workspace, repoSlug)
-            .retrieve()
-            .body(new ParameterizedTypeReference<Map<String, Object>>() {
-            });
-
-        if (response == null || !response.containsKey("values")) break;
-
-        List<Map<String, Object>> commits = (List<Map<String, Object>>) response.get("values");
-        boolean reachedBeforeRange = false;
-
-        for (Map<String, Object> commit : commits) {
-          String dateStr = (String) commit.get("date");
-          if (dateStr == null) continue;
-
-          LocalDate commitDate = Instant.parse(dateStr).atZone(ZoneOffset.UTC).toLocalDate();
-
-          // Commits are newest-first — stop if we've passed the year start
-          if (commitDate.isBefore(fromDate)) {
-            reachedBeforeRange = true;
-            break;
-          }
-
-          if (commitDate.isAfter(toDate)) continue;
-
-          // Check author
-          if (isAuthor(commit, authUsername)) {
-            activity.merge(commitDate, 1, Integer::sum);
-          }
-        }
-
-        if (reachedBeforeRange) break;
-
-        url = response.get("next") != null ? (String) response.get("next") : null;
-        if (url != null) {
-          url = url.replace(BITBUCKET_API_BASE, "");
-        }
-      }
+      return OffsetDateTime.parse(dateStr).toLocalDate();
     } catch (Exception e) {
-      log.warn("Failed to fetch Bitbucket commits for {}/{}: {}", workspace, repoSlug, e.getMessage());
+      log.warn("Failed to parse date: {}", dateStr);
+      return null;
     }
   }
 
-  @SuppressWarnings("unchecked")
   private boolean isAuthor(Map<String, Object> commit, String username) {
     Object authorObj = commit.get("author");
-    if (authorObj instanceof Map<?, ?> author) {
-      // Check nested user object
-      Object userObj = author.get("user");
-      if (userObj instanceof Map<?, ?> user) {
-        String authorUsername = (String) user.get("username");
-        if (username.equalsIgnoreCase(authorUsername)) return true;
-      }
-      // Fall back to raw string (e.g. "John Doe <john@example.com>")
-      String raw = (String) author.get("raw");
-      if (raw != null && raw.toLowerCase().contains(username.toLowerCase())) return true;
+    if (!(authorObj instanceof Map<?, ?> author))
+      return false;
+
+    // Best: check the linked user account
+    Object userObj = author.get("user");
+    if (userObj instanceof Map<?, ?> user) {
+      String authorUsername = (String) user.get("username");
+      if (username.equalsIgnoreCase(authorUsername))
+        return true;
     }
+
+    // Fallback: check the raw "Name <email>" string
+    String raw = (String) author.get("raw");
+    if (raw != null && raw.toLowerCase().contains(username.toLowerCase()))
+      return true;
+
     return false;
   }
 }
